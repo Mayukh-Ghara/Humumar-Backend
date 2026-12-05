@@ -1,0 +1,115 @@
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import InvalidTokenError, UserRole, decode_token
+from app.db.session import get_db
+from app.models.base_user import BaseUser
+from app.services.base_user_service import BaseUserCRUD, PasswordAuthUserCRUD
+from app.services.customer_user_service import customer_user_service
+from app.services.delivery_user_service import delivery_user_service
+from app.services.merchant_user_service import merchant_user_service
+from app.services.zone_admin_service import zone_admin_service
+
+DBSession = Annotated[AsyncSession, Depends(get_db)]
+
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/api/v1/auth/zone-admins/login",
+    description=(
+        "Email/password login for merchants, delivery users, and zone admins. "
+        "Customers must authenticate passwordlessly via "
+        "POST /api/v1/auth/customers/otp/request and /api/v1/auth/customers/otp/verify."
+    ),
+)
+
+ROLE_SERVICE_MAP: dict[UserRole, BaseUserCRUD[Any, Any, Any]] = {
+    "merchant": merchant_user_service,
+    "customer": customer_user_service,
+    "delivery": delivery_user_service,
+    "zone_admin": zone_admin_service,
+}
+
+PASSWORD_AUTH_SERVICE_MAP: dict[str, PasswordAuthUserCRUD[Any, Any, Any]] = {
+    "merchant": merchant_user_service,
+    "delivery": delivery_user_service,
+    "zone_admin": zone_admin_service,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Principal:
+    """Authenticated user principal resolved from a validated JWT access token."""
+
+    id: uuid.UUID
+    role: UserRole
+    user: BaseUser
+
+
+def _credentials_exception() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def get_current_principal(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    db: DBSession,
+) -> Principal:
+    """Validate the Bearer access token and load the corresponding active user."""
+    try:
+        payload = decode_token(token, expected_type="access")
+    except InvalidTokenError as exc:
+        raise _credentials_exception() from exc
+
+    service = ROLE_SERVICE_MAP.get(payload.role)
+    if service is None:
+        raise _credentials_exception()
+
+    user = await service.get_by_id(db, payload.sub)
+    if user is None or not user.active:
+        raise _credentials_exception()
+
+    return Principal(id=user.id, role=payload.role, user=user)
+
+
+CurrentPrincipal = Annotated[Principal, Depends(get_current_principal)]
+
+
+def require_roles(*roles: UserRole) -> Callable[[CurrentPrincipal], Principal]:
+    """Dependency factory requiring the authenticated principal to hold an allowed role."""
+    allowed = frozenset(roles)
+
+    def _role_checker(principal: CurrentPrincipal) -> Principal:
+        if principal.role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions",
+            )
+        return principal
+
+    return _role_checker
+
+
+def require_self_or_zone_admin(
+    target_role: UserRole,
+) -> Callable[[uuid.UUID, CurrentPrincipal], Principal]:
+    """Allow zone_admin or the authenticated user whose ID and role match the target."""
+
+    def _checker(id: uuid.UUID, principal: CurrentPrincipal) -> Principal:
+        if principal.role == "zone_admin":
+            return principal
+        if principal.role == target_role and principal.id == id:
+            return principal
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions",
+        )
+
+    return _checker

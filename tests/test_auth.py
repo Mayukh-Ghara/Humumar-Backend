@@ -2,6 +2,7 @@ import uuid
 from datetime import timedelta
 from typing import cast
 
+import fakeredis
 import jwt
 import pytest
 from httpx import AsyncClient
@@ -24,6 +25,7 @@ from app.services.base_user_service import ConflictError
 from app.services.customer_user_service import customer_user_service
 from app.services.delivery_user_service import delivery_user_service
 from app.services.merchant_user_service import merchant_user_service
+from app.services.otp import RedisOTPService
 from app.services.zone_admin_service import zone_admin_service
 from scripts.create_zone_admin import create_zone_admin_record
 from tests.conftest import InMemoryAsyncSession
@@ -484,3 +486,240 @@ def test_settings_has_required_auth_config() -> None:
     assert settings.ACCESS_TOKEN_EXPIRE_MINUTES == 15
     assert settings.REFRESH_TOKEN_EXPIRE_DAYS == 7
     assert len(settings.SECRET_KEY) >= 32
+
+
+async def test_refresh_token_rotation_revokes_old_token(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+    fake_redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    """After a successful /refresh, the old refresh token must be rejected (rotation)."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Rot",
+            email="mrot@example.com",
+            mobile="+14155554001",
+            password="Password1",
+        ),
+    )
+
+    # Login to get tokens
+    login_resp = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={"email": "mrot@example.com", "password": "Password1"},
+    )
+    assert login_resp.status_code == 200
+    tokens = login_resp.json()
+    old_refresh = tokens["refresh_token"]
+
+    # First refresh succeeds and issues a new pair
+    ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": old_refresh},
+    )
+    assert ref_resp.status_code == 200
+    new_tokens = ref_resp.json()
+    assert new_tokens["refresh_token"] != old_refresh
+    assert new_tokens["access_token"] != tokens["access_token"]
+
+    # Old refresh token is now revoked (rotation) -> 401
+    old_ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": old_refresh},
+    )
+    assert old_ref_resp.status_code == 401
+    assert old_ref_resp.json()["detail"] == "Invalid or expired refresh token"
+
+    # New refresh token still works
+    new_ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": new_tokens["refresh_token"]},
+    )
+    assert new_ref_resp.status_code == 200
+
+    # The new access token works on /auth/me
+    me_resp = await client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {new_tokens['access_token']}"},
+    )
+    assert me_resp.status_code == 200
+
+
+async def test_manually_blocklisted_refresh_token_rejected(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+    fake_redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    """A refresh token whose JTI is blocklisted in Redis is rejected on /refresh."""
+    db = cast(AsyncSession, fake_db)
+    merchant = await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Block",
+            email="mblock@example.com",
+            mobile="+14155554002",
+            password="Password1",
+        ),
+    )
+
+    # Create a refresh token and manually blocklist its JTI in Redis
+    refresh = create_refresh_token(merchant.id, "merchant")
+    payload = decode_token(refresh, expected_type="refresh")
+
+    otp_service = RedisOTPService(redis=fake_redis)
+    await otp_service.block_token(jti=str(payload.jti), ttl_seconds=300)
+
+    assert await otp_service.is_token_blocklisted(jti=str(payload.jti)) is True
+
+    # /refresh with blocklisted token -> 401
+    resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh},
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "Invalid or expired refresh token"
+
+
+async def test_logout_revokes_refresh_token(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+    fake_redis: fakeredis.FakeAsyncRedis,
+) -> None:
+    """Logout with a refresh token revokes it; subsequent /refresh is rejected."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Logout",
+            email="mlogout@example.com",
+            mobile="+14155554003",
+            password="Password1",
+        ),
+    )
+
+    # Login to get tokens
+    login_resp = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={"email": "mlogout@example.com", "password": "Password1"},
+    )
+    assert login_resp.status_code == 200
+    tokens = login_resp.json()
+
+    # Logout with refresh token
+    logout_resp = await client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert logout_resp.status_code == 200
+    assert logout_resp.json()["message"] == "Logged out successfully"
+
+    # Refresh token is now revoked -> 401
+    ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert ref_resp.status_code == 401
+
+    # Access token is also revoked -> 401 on /auth/me
+    me_resp = await client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert me_resp.status_code == 401
+
+
+async def test_logout_without_refresh_token(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+) -> None:
+    """Logout without a refresh token only revokes the access token; refresh still works."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant NoRefresh",
+            email="mnorefresh@example.com",
+            mobile="+14155554004",
+            password="Password1",
+        ),
+    )
+
+    # Login to get tokens
+    login_resp = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={"email": "mnorefresh@example.com", "password": "Password1"},
+    )
+    assert login_resp.status_code == 200
+    tokens = login_resp.json()
+
+    # Logout without refresh token (no body)
+    logout_resp = await client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert logout_resp.status_code == 200
+
+    # Access token is revoked -> 401 on /auth/me
+    me_resp = await client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    )
+    assert me_resp.status_code == 401
+
+    # Refresh token still works (was not revoked)
+    ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert ref_resp.status_code == 200
+
+
+async def test_customer_refresh_token_rotation(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Customer refresh token rotation works after OTP login."""
+    import app.services.otp as otp_module
+
+    monkeypatch.setattr(otp_module, "generate_otp_code", lambda: "123456")
+    mobile = "+14155554000"
+
+    # Sign up via OTP
+    await client.post(
+        "/api/v1/auth/customers/otp/request",
+        json={"mobile": mobile},
+    )
+    resp = await client.post(
+        "/api/v1/auth/customers/otp/verify",
+        json={"mobile": mobile, "otp": "123456"},
+    )
+    assert resp.status_code == 200
+    tokens = resp.json()
+
+    # Refresh succeeds and issues a new pair
+    ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert ref_resp.status_code == 200
+    new_tokens = ref_resp.json()
+    assert new_tokens["refresh_token"] != tokens["refresh_token"]
+
+    # Old customer refresh token is revoked -> 401
+    old_ref_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert old_ref_resp.status_code == 401
+
+    # New refresh token works and new access token works on /auth/me
+    me_resp = await client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {new_tokens['access_token']}"},
+    )
+    assert me_resp.status_code == 200
+    assert me_resp.json()["role"] == "customer"

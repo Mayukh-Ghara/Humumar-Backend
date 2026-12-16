@@ -1,7 +1,7 @@
 from json import JSONDecodeError
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 
@@ -11,6 +11,8 @@ from app.api.deps import (
     CurrentPrincipal,
     DBSession,
     Principal,
+    RedisOTPServiceDep,
+    oauth2_scheme,
     require_roles,
 )
 from app.core.config import settings
@@ -20,6 +22,7 @@ from app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    remaining_ttl_seconds,
     verify_password,
 )
 from app.schemas.auth import (
@@ -27,6 +30,7 @@ from app.schemas.auth import (
     ChangePasswordRequest,
     CustomerTokenResponse,
     LoginRequest,
+    LogoutRequest,
     MessageResponse,
     OTPRequest,
     OTPRequestResponse,
@@ -38,14 +42,7 @@ from app.services.base_user_service import PasswordAuthUserCRUD
 from app.services.customer_user_service import customer_user_service
 from app.services.delivery_user_service import delivery_user_service
 from app.services.merchant_user_service import merchant_user_service
-from app.services.otp import (
-    OTPRateLimitError,
-    OTPVerificationError,
-    SMSProvider,
-    get_sms_provider,
-    request_login_otp,
-    verify_login_otp,
-)
+from app.services.otp import OTPRateLimitError, OTPVerificationError, get_sms_provider
 from app.services.zone_admin_service import zone_admin_service
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
@@ -108,13 +105,22 @@ async def _parse_login_request(request: Request) -> LoginRequest:
 async def _authenticate_and_issue_tokens(
     request: Request,
     db: DBSession,
+    redis_otp: RedisOTPServiceDep,
     service: PasswordAuthUserCRUD[Any, Any, Any],
     role: UserRole,
 ) -> TokenResponse:
-    """Authenticate an email/password user and issue access and refresh tokens."""
+    """Authenticate an email/password user and issue access and refresh tokens.
+
+    Failed attempts increment the login rate-limit counter for the client IP.
+    """
     credentials = await _parse_login_request(request)
     user = await service.authenticate(db, str(credentials.email), credentials.password)
     if user is None:
+        client_ip = request.client.host if request.client is not None else None
+        await redis_otp.record_failed_login(
+            ip_address=client_ip,
+            mobile=None,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -131,9 +137,15 @@ async def _authenticate_and_issue_tokens(
     response_model=TokenResponse,
     openapi_extra=_LOGIN_OPENAPI_EXTRA,
 )
-async def login_merchant(request: Request, db: DBSession) -> TokenResponse:
+async def login_merchant(
+    request: Request,
+    db: DBSession,
+    redis_otp: RedisOTPServiceDep,
+) -> TokenResponse:
     """Authenticate a merchant user with email and password."""
-    return await _authenticate_and_issue_tokens(request, db, merchant_user_service, "merchant")
+    return await _authenticate_and_issue_tokens(
+        request, db, redis_otp, merchant_user_service, "merchant"
+    )
 
 
 @router.post(
@@ -141,9 +153,15 @@ async def login_merchant(request: Request, db: DBSession) -> TokenResponse:
     response_model=TokenResponse,
     openapi_extra=_LOGIN_OPENAPI_EXTRA,
 )
-async def login_delivery_user(request: Request, db: DBSession) -> TokenResponse:
+async def login_delivery_user(
+    request: Request,
+    db: DBSession,
+    redis_otp: RedisOTPServiceDep,
+) -> TokenResponse:
     """Authenticate a delivery user with email and password."""
-    return await _authenticate_and_issue_tokens(request, db, delivery_user_service, "delivery")
+    return await _authenticate_and_issue_tokens(
+        request, db, redis_otp, delivery_user_service, "delivery"
+    )
 
 
 @router.post(
@@ -151,35 +169,36 @@ async def login_delivery_user(request: Request, db: DBSession) -> TokenResponse:
     response_model=TokenResponse,
     openapi_extra=_LOGIN_OPENAPI_EXTRA,
 )
-async def login_zone_admin(request: Request, db: DBSession) -> TokenResponse:
+async def login_zone_admin(
+    request: Request,
+    db: DBSession,
+    redis_otp: RedisOTPServiceDep,
+) -> TokenResponse:
     """Authenticate a zone admin with email and password."""
-    return await _authenticate_and_issue_tokens(request, db, zone_admin_service, "zone_admin")
-
-
-def get_sms_provider_dep() -> SMSProvider:
-    """Dependency providing the configured SMSProvider instance."""
-    return get_sms_provider()
+    return await _authenticate_and_issue_tokens(
+        request, db, redis_otp, zone_admin_service, "zone_admin"
+    )
 
 
 @router.post("/customers/otp/request", response_model=OTPRequestResponse)
 async def request_customer_otp(
     payload: OTPRequest,
     request: Request,
-    db: DBSession,
-    sms_provider: Annotated[SMSProvider, Depends(get_sms_provider_dep)],
+    redis_otp: RedisOTPServiceDep,
 ) -> OTPRequestResponse:
-    """Request a passwordless 6-digit login OTP for a customer mobile number."""
-    existing = await customer_user_service.get_by_mobile(db, payload.mobile)
-    send_sms = existing is None or existing.active
+    """Request a passwordless 6-digit login OTP for a customer mobile number.
+
+    The OTP is stored in Redis (not PostgreSQL) and rate limits are enforced
+    atomically via Redis counters.
+    """
     client_ip = request.client.host if request.client is not None else None
+    sms_provider = get_sms_provider()
 
     try:
-        await request_login_otp(
-            db,
+        await redis_otp.request_login_otp(
             mobile=payload.mobile,
             ip_address=client_ip,
             sms_provider=sms_provider,
-            send_sms=send_sms,
         )
     except OTPRateLimitError as exc:
         raise HTTPException(
@@ -198,18 +217,36 @@ async def request_customer_otp(
 @router.post("/customers/otp/verify", response_model=CustomerTokenResponse)
 async def verify_customer_otp(
     payload: OTPVerifyRequest,
+    request: Request,
     db: DBSession,
+    redis_otp: RedisOTPServiceDep,
 ) -> CustomerTokenResponse:
-    """Verify a customer OTP and issue JWT access and refresh tokens."""
+    """Verify a customer OTP and issue JWT access and refresh tokens.
+
+    Failed attempts increment the login rate-limit counters for the client IP
+    and mobile number; a successful verification clears them.
+    """
     invalid_exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired OTP",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    client_ip = request.client.host if request.client is not None else None
+
     try:
-        await verify_login_otp(db, mobile=payload.mobile, code=payload.otp)
+        await redis_otp.verify_login_otp(mobile=payload.mobile, code=payload.otp)
     except OTPVerificationError as exc:
+        await redis_otp.record_failed_login(
+            ip_address=client_ip,
+            mobile=payload.mobile,
+        )
         raise invalid_exc from exc
+
+    # Successful verification: clear any prior failed-login counters.
+    await redis_otp.clear_login_attempts(
+        ip_address=client_ip,
+        mobile=payload.mobile,
+    )
 
     customer, is_new_user = await customer_user_service.get_or_create_verified_by_mobile(
         db,
@@ -227,8 +264,18 @@ async def verify_customer_otp(
 
 
 @router.post("/refresh", response_model=TokenResponse)
-async def refresh_tokens(payload: RefreshRequest, db: DBSession) -> TokenResponse:
-    """Validate a refresh token and issue a fresh access and refresh token pair."""
+async def refresh_tokens(
+    payload: RefreshRequest,
+    db: DBSession,
+    redis_otp: RedisOTPServiceDep,
+) -> TokenResponse:
+    """Validate a refresh token, revoke it (rotation), and issue a fresh pair.
+
+    The presented refresh token is checked against the Redis blocklist first.
+    If it has already been revoked (e.g. reused after rotation or revoked on
+    logout), the request is rejected. On success, the old refresh JTI is
+    blocklisted so it cannot be reused, and a new access/refresh pair is issued.
+    """
     auth_exc = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired refresh token",
@@ -239,6 +286,10 @@ async def refresh_tokens(payload: RefreshRequest, db: DBSession) -> TokenRespons
     except InvalidTokenError as exc:
         raise auth_exc from exc
 
+    # Reject if this refresh token has already been revoked (rotation/logout).
+    if await redis_otp.is_token_blocklisted(jti=str(token_payload.jti)):
+        raise auth_exc
+
     service = ROLE_SERVICE_MAP.get(token_payload.role)
     if service is None:
         raise auth_exc
@@ -247,10 +298,54 @@ async def refresh_tokens(payload: RefreshRequest, db: DBSession) -> TokenRespons
     if user is None or not user.active:
         raise auth_exc
 
+    # Rotate: revoke the presented refresh token so it cannot be used again.
+    ttl = remaining_ttl_seconds(token_payload)
+    await redis_otp.block_token(jti=str(token_payload.jti), ttl_seconds=ttl)
+
     return TokenResponse(
         access_token=create_access_token(user.id, token_payload.role),
         refresh_token=create_refresh_token(user.id, token_payload.role),
     )
+
+
+@router.post("/logout", response_model=MessageResponse)
+async def logout(
+    principal: CurrentPrincipal,
+    token: Annotated[str, Depends(oauth2_scheme)],
+    redis_otp: RedisOTPServiceDep,
+    payload: Annotated[LogoutRequest | None, Body()] = None,
+) -> MessageResponse:
+    """Revoke the current access token (and optional refresh token) by adding
+    their JTIs to the Redis blocklist.
+
+    The blocklisted JTI expires automatically when the token would have expired.
+    If a ``refresh_token`` is supplied in the body, its JTI is blocklisted too,
+    fully ending the session.
+    """
+    try:
+        access_payload = decode_token(token, expected_type="access")
+    except InvalidTokenError:
+        # Token is already invalid; nothing to blocklist.
+        return MessageResponse(message="Logged out successfully")
+
+    ttl = remaining_ttl_seconds(access_payload)
+    await redis_otp.block_token(jti=str(access_payload.jti), ttl_seconds=ttl)
+
+    # Optionally revoke the refresh token as well to fully end the session.
+    if payload is not None and payload.refresh_token:
+        try:
+            refresh_payload = decode_token(
+                payload.refresh_token, expected_type="refresh"
+            )
+            refresh_ttl = remaining_ttl_seconds(refresh_payload)
+            await redis_otp.block_token(
+                jti=str(refresh_payload.jti), ttl_seconds=refresh_ttl
+            )
+        except InvalidTokenError:
+            # Refresh token already invalid; nothing to blocklist.
+            pass
+
+    return MessageResponse(message="Logged out successfully")
 
 
 @router.post("/change-password", response_model=MessageResponse)

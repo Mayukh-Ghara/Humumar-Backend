@@ -3,8 +3,7 @@ from typing import Annotated, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
-from app.api.deps import DBSession, Principal, require_roles
-from app.api.v1.endpoints.auth import get_sms_provider_dep
+from app.api.deps import DBSession, Principal, RedisOTPServiceDep, require_roles
 from app.core.config import settings
 from app.models.customer_user import CustomerUser
 from app.schemas.auth import OTPRequestResponse
@@ -17,13 +16,7 @@ from app.schemas.customer_user import (
 )
 from app.services.base_user_service import ConflictError
 from app.services.customer_user_service import customer_user_service
-from app.services.otp import (
-    OTPRateLimitError,
-    OTPVerificationError,
-    SMSProvider,
-    request_delete_otp,
-    verify_delete_otp,
-)
+from app.services.otp import OTPRateLimitError, OTPVerificationError, get_sms_provider
 
 router = APIRouter(prefix="/customers", tags=["customers"])
 
@@ -56,8 +49,7 @@ async def update_my_profile(
 async def request_my_delete_otp(
     request: Request,
     principal: Annotated[Principal, Depends(require_roles("customer"))],
-    db: DBSession,
-    sms_provider: Annotated[SMSProvider, Depends(get_sms_provider_dep)],
+    redis_otp: RedisOTPServiceDep,
 ) -> OTPRequestResponse:
     """Send a 6-digit OTP to verify permanent deletion of the customer's own account."""
     customer = cast(CustomerUser, principal.user)
@@ -68,9 +60,9 @@ async def request_my_delete_otp(
         )
 
     client_ip = request.client.host if request.client is not None else None
+    sms_provider = get_sms_provider()
     try:
-        await request_delete_otp(
-            db,
+        await redis_otp.request_delete_otp(
             mobile=customer.mobile,
             ip_address=client_ip,
             sms_provider=sms_provider,
@@ -94,6 +86,7 @@ async def delete_my_account(
     payload: CustomerDeleteRequest,
     principal: Annotated[Principal, Depends(require_roles("customer"))],
     db: DBSession,
+    redis_otp: RedisOTPServiceDep,
 ) -> None:
     """Verify the deletion OTP and permanently delete the authenticated customer's account."""
     customer = cast(CustomerUser, principal.user)
@@ -104,7 +97,7 @@ async def delete_my_account(
         )
 
     try:
-        await verify_delete_otp(db, mobile=customer.mobile, code=payload.otp)
+        await redis_otp.verify_delete_otp(mobile=customer.mobile, code=payload.otp)
     except OTPVerificationError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

@@ -1,15 +1,18 @@
 import hashlib
 import hmac
+import json
 import math
 import secrets
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
 
+from redis.asyncio import Redis
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.phone import normalize_e164_mobile
+from app.core.redis import get_redis_client
 from app.models.otp_challenge import OTPChallenge
 
 CUSTOMER_LOGIN_PURPOSE = "customer_login"
@@ -341,3 +344,356 @@ async def cleanup_expired_otp_challenges(
     result = await db.execute(stmt)
     await db.commit()
     return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+class RedisOTPService:
+    """Redis-backed OTP service with rate limiting.
+
+    Replaces the PostgreSQL ``otp_challenge`` table for OTP storage and
+    rate limiting. All keys carry a TTL so Redis evicts stale data
+    automatically.
+    """
+
+    def __init__(self, redis: Redis | None = None) -> None:
+        self._redis = redis
+
+    @property
+    def redis(self) -> Redis:
+        if self._redis is None:
+            self._redis = get_redis_client()
+        return self._redis
+
+    # -- key helpers -------------------------------------------------------
+
+    def _otp_key(self, mobile: str, purpose: str) -> str:
+        return f"otp:{mobile}:{purpose}"
+
+    def _ratelimit_otp_key(self, mobile: str, purpose: str) -> str:
+        return f"ratelimit:otp:{mobile}:{purpose}"
+
+    def _cooldown_key(self, mobile: str, purpose: str) -> str:
+        return f"ratelimit:cooldown:{mobile}:{purpose}"
+
+    def _ratelimit_login_key(self, ip: str) -> str:
+        return f"ratelimit:login:{ip}"
+
+    # -- rate limiting -----------------------------------------------------
+
+    async def _enforce_rate_limits(
+        self,
+        *,
+        mobile: str,
+        purpose: str,
+        ip_address: str | None,
+        now: datetime,
+    ) -> None:
+        """Enforce per-IP hourly, per-mobile hourly, and cooldown limits using Redis.
+
+        Raises:
+            OTPRateLimitError: If any limit is exceeded, with ``retry_after`` seconds.
+        """
+        # Per-IP hourly limit (login attempts).
+        if ip_address is not None:
+            ip_key = self._ratelimit_login_key(ip_address)
+            ip_count = await self.redis.incr(ip_key)
+            if ip_count == 1:
+                await self.redis.expire(
+                    ip_key, settings.REDIS_RATELIMIT_LOGIN_WINDOW_SECONDS
+                )
+            if ip_count > settings.OTP_MAX_REQUESTS_PER_IP_PER_HOUR:
+                ttl = await self.redis.ttl(ip_key)
+                raise OTPRateLimitError(
+                    retry_after=max(1, ttl),
+                    detail="Too many login attempts from this IP",
+                )
+
+        # Per-mobile per-purpose hourly OTP request limit.
+        otp_rl_key = self._ratelimit_otp_key(mobile, purpose)
+        otp_count = await self.redis.incr(otp_rl_key)
+        if otp_count == 1:
+            await self.redis.expire(
+                otp_rl_key, settings.REDIS_RATELIMIT_OTP_WINDOW_SECONDS
+            )
+        if otp_count > settings.OTP_MAX_REQUESTS_PER_MOBILE_PER_HOUR:
+            ttl = await self.redis.ttl(otp_rl_key)
+            raise OTPRateLimitError(
+                retry_after=max(1, ttl),
+                detail="Too many OTP requests for this mobile number",
+            )
+
+        # Resend cooldown.
+        cooldown_key = self._cooldown_key(mobile, purpose)
+        if await self.redis.exists(cooldown_key):
+            ttl = await self.redis.ttl(cooldown_key)
+            raise OTPRateLimitError(
+                retry_after=max(1, ttl),
+                detail="Please wait before requesting another OTP",
+            )
+
+    # -- public API --------------------------------------------------------
+
+    async def request_otp(
+        self,
+        *,
+        mobile: str,
+        purpose: str,
+        ip_address: str | None = None,
+        sms_provider,
+        send_sms: bool = True,
+    ) -> dict[str, str]:
+        """Create and store a fresh OTP in Redis, then send it via SMS.
+
+        Returns a dict with ``mobile`` and ``purpose``. The OTP itself is
+        never returned over the API (except in dev via console provider).
+        """
+        normalized_mobile = normalize_e164_mobile(mobile)
+        now = datetime.now(UTC)
+
+        await self._enforce_rate_limits(
+            mobile=normalized_mobile,
+            purpose=purpose,
+            ip_address=ip_address,
+            now=now,
+        )
+
+        code = generate_otp_code()
+        code_hash = compute_otp_hmac(normalized_mobile, code)
+        expires_at = now + timedelta(minutes=settings.OTP_EXPIRE_MINUTES)
+
+        payload: dict[str, str | int | None] = {
+            "code_hash": code_hash,
+            "attempts": 0,
+            "expires_at": expires_at.isoformat(),
+            "consumed_at": None,
+            "created_at": now.isoformat(),
+            "purpose": purpose,
+        }
+
+        otp_key = self._otp_key(normalized_mobile, purpose)
+        await self.redis.set(
+            otp_key,
+            json.dumps(payload),
+            ex=settings.REDIS_OTP_TTL_SECONDS,
+        )
+
+        # Set resend cooldown marker.
+        await self.redis.set(
+            self._cooldown_key(normalized_mobile, purpose),
+            "1",
+            ex=settings.OTP_RESEND_COOLDOWN_SECONDS,
+        )
+
+        if send_sms and sms_provider is not None:
+            await sms_provider.send_otp(normalized_mobile, code)
+
+        return {"mobile": normalized_mobile, "purpose": purpose}
+
+    async def verify_otp(
+        self,
+        *,
+        mobile: str,
+        purpose: str,
+        code: str,
+    ) -> bool:
+        """Validate and consume an OTP stored in Redis.
+
+        Returns ``True`` on success. Raises :class:`OTPVerificationError`
+        on any failure (missing, expired, exhausted, or mismatched).
+        """
+        normalized_mobile = normalize_e164_mobile(mobile)
+        now = datetime.now(UTC)
+
+        otp_key = self._otp_key(normalized_mobile, purpose)
+        raw = await self.redis.get(otp_key)
+        if raw is None:
+            raise OTPVerificationError("Invalid or expired OTP")
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            await self.redis.delete(otp_key)
+            raise OTPVerificationError("Invalid or expired OTP") from exc
+
+        if data.get("consumed_at") is not None:
+            raise OTPVerificationError("Invalid or expired OTP")
+
+        expires_at = datetime.fromisoformat(data["expires_at"])
+        if expires_at <= now:
+            await self.redis.delete(otp_key)
+            raise OTPVerificationError("Invalid or expired OTP")
+
+        attempts = int(data.get("attempts", 0))
+        if attempts >= settings.OTP_MAX_ATTEMPTS:
+            await self.redis.delete(otp_key)
+            raise OTPVerificationError("Invalid or expired OTP")
+
+        if not verify_otp_hmac(normalized_mobile, code, str(data["code_hash"])):
+            attempts += 1
+            data["attempts"] = attempts
+            ttl = await self.redis.ttl(otp_key)
+            if attempts >= settings.OTP_MAX_ATTEMPTS:
+                data["consumed_at"] = now.isoformat()
+            await self.redis.set(otp_key, json.dumps(data), ex=max(ttl, 1))
+            raise OTPVerificationError("Invalid or expired OTP")
+
+        # Success: consume the OTP by deleting the key.
+        await self.redis.delete(otp_key)
+        # Clear the cooldown so the user can request a fresh OTP if needed.
+        await self.redis.delete(self._cooldown_key(normalized_mobile, purpose))
+        return True
+
+    # -- convenience wrappers matching existing PG API ---------------------
+
+    async def request_login_otp(
+        self,
+        *,
+        mobile: str,
+        ip_address: str | None = None,
+        sms_provider,
+        send_sms: bool = True,
+    ) -> dict[str, str]:
+        """Request a customer login OTP (purpose ``customer_login``)."""
+        return await self.request_otp(
+            mobile=mobile,
+            purpose=CUSTOMER_LOGIN_PURPOSE,
+            ip_address=ip_address,
+            sms_provider=sms_provider,
+            send_sms=send_sms,
+        )
+
+    async def verify_login_otp(
+        self,
+        *,
+        mobile: str,
+        code: str,
+    ) -> bool:
+        """Verify a customer login OTP (purpose ``customer_login``)."""
+        return await self.verify_otp(
+            mobile=mobile,
+            purpose=CUSTOMER_LOGIN_PURPOSE,
+            code=code,
+        )
+
+    async def request_delete_otp(
+        self,
+        *,
+        mobile: str,
+        ip_address: str | None = None,
+        sms_provider,
+    ) -> dict[str, str]:
+        """Request a customer account-deletion OTP (purpose ``customer_delete``)."""
+        return await self.request_otp(
+            mobile=mobile,
+            purpose=CUSTOMER_DELETE_PURPOSE,
+            ip_address=ip_address,
+            sms_provider=sms_provider,
+            send_sms=True,
+        )
+
+    async def verify_delete_otp(
+        self,
+        *,
+        mobile: str,
+        code: str,
+    ) -> bool:
+        """Verify a customer account-deletion OTP (purpose ``customer_delete``)."""
+        return await self.verify_otp(
+            mobile=mobile,
+            purpose=CUSTOMER_DELETE_PURPOSE,
+            code=code,
+        )
+
+    # -- login attempt rate limiting -------------------------------------
+
+    def _login_ip_key(self, ip_address: str) -> str:
+        return f"ratelimit:login:ip:{ip_address}"
+
+    def _login_mobile_key(self, mobile: str) -> str:
+        return f"ratelimit:login:mobile:{mobile}"
+
+    async def check_login_rate_limit(
+        self,
+        *,
+        ip_address: str | None,
+        mobile: str | None,
+    ) -> None:
+        """Check whether login is rate-limited for the given IP and/or mobile.
+
+        Raises:
+            OTPRateLimitError: If either counter exceeds its threshold.
+        """
+        if ip_address is not None:
+            ip_key = self._login_ip_key(ip_address)
+            ip_count = await self.redis.get(ip_key)
+            if ip_count is not None and int(ip_count) >= settings.LOGIN_MAX_ATTEMPTS_PER_IP:
+                ttl = await self.redis.ttl(ip_key)
+                raise OTPRateLimitError(
+                    retry_after=max(1, ttl),
+                    detail="Too many failed login attempts from this IP.",
+                )
+
+        if mobile is not None:
+            mobile_key = self._login_mobile_key(mobile)
+            mobile_count = await self.redis.get(mobile_key)
+            if (
+                mobile_count is not None
+                and int(mobile_count) >= settings.LOGIN_MAX_ATTEMPTS_PER_MOBILE
+            ):
+                ttl = await self.redis.ttl(mobile_key)
+                raise OTPRateLimitError(
+                    retry_after=max(1, ttl),
+                    detail="Too many failed login attempts for this mobile number.",
+                )
+
+    async def record_failed_login(
+        self,
+        *,
+        ip_address: str | None = None,
+        mobile: str | None = None,
+    ) -> None:
+        """Increment failed-login counters for IP and/or mobile.
+
+        Each counter expires after ``LOGIN_RATELIMIT_WINDOW_SECONDS``.
+        """
+        window = settings.LOGIN_RATELIMIT_WINDOW_SECONDS
+
+        if ip_address is not None:
+            ip_key = self._login_ip_key(ip_address)
+            ip_count = await self.redis.incr(ip_key)
+            if ip_count == 1:
+                await self.redis.expire(ip_key, window)
+
+        if mobile is not None:
+            mobile_key = self._login_mobile_key(mobile)
+            mobile_count = await self.redis.incr(mobile_key)
+            if mobile_count == 1:
+                await self.redis.expire(mobile_key, window)
+
+    async def clear_login_attempts(
+        self,
+        *,
+        ip_address: str | None = None,
+        mobile: str | None = None,
+    ) -> None:
+        """Clear failed-login counters after a successful authentication."""
+        if ip_address is not None:
+            await self.redis.delete(self._login_ip_key(ip_address))
+        if mobile is not None:
+            await self.redis.delete(self._login_mobile_key(mobile))
+
+    # -- JWT blocklist ----------------------------------------------------
+
+    def _blocklist_key(self, jti: str) -> str:
+        return f"blocklist:jti:{jti}"
+
+    async def block_token(self, *, jti: str, ttl_seconds: int) -> None:
+        """Add a JWT JTI to the blocklist with a TTL matching the token's remaining life."""
+        if not settings.JWT_BLOCKLIST_ENABLED:
+            return
+        await self.redis.set(self._blocklist_key(jti), "1", ex=max(ttl_seconds, 1))
+
+    async def is_token_blocklisted(self, *, jti: str) -> bool:
+        """Return ``True`` if the JTI is present in the blocklist."""
+        if not settings.JWT_BLOCKLIST_ENABLED:
+            return False
+        return await self.redis.exists(self._blocklist_key(jti)) == 1

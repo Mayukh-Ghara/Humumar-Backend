@@ -125,3 +125,10 @@ def decode_token(token: str, expected_type: TokenType) -> TokenPayload:
         raise InvalidTokenError("Invalid token type")
 
     return payload
+
+
+def remaining_ttl_seconds(payload: TokenPayload) -> int:
+    """Return the remaining seconds until the token expires (clamped to >= 1)."""
+    now = datetime.now(UTC)
+    ttl = (payload.exp - now).total_seconds()
+    return max(1, int(ttl))

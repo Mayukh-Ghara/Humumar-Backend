@@ -33,8 +33,13 @@ class CustomerUserCRUD(BaseUserCRUD[CustomerUser, CustomerUserCreate, CustomerUs
         return await super().get_by_mobile(db, normalized_mobile)
 
     async def create(self, db: AsyncSession, payload: CustomerUserCreate) -> CustomerUser:
-        """Create a customer user and mark profile completion if all profile fields are set."""
+        """Create a customer user and mark profile completion if all profile fields are set.
+
+        Customers authenticate passwordlessly via mobile OTP, so ``password_hash`` is
+        explicitly left as ``None``.
+        """
         customer = await super().create(db, payload)
+        customer.password_hash = None
         if (
             customer.profile_completed_at is None
             and customer.fullname is not None

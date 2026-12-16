@@ -7,7 +7,12 @@ from app.models.base_user import BaseUser
 
 
 class CustomerUser(BaseUser):
-    """SQLAlchemy model for the customer_user table."""
+    """SQLAlchemy model for the customer_user table.
+
+    Customers authenticate passwordlessly via mobile number + OTP.
+    ``mobile`` is the primary identifier and is required.
+    ``email`` and ``password_hash`` are optional and not used for login.
+    """
 
     __tablename__ = "customer_user"
     __table_args__ = (
@@ -24,11 +29,17 @@ class CustomerUser(BaseUser):
         index=True,
         nullable=True,
     )
-    mobile: Mapped[str | None] = mapped_column(  # type: ignore[assignment]
+    mobile: Mapped[str] = mapped_column(
         String(32),
         unique=True,
         index=True,
-        nullable=True,
+        nullable=False,
+    )
+    auth_provider: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="mobile_otp",
+        server_default="mobile_otp",
     )
     gender: Mapped[str | None] = mapped_column(String(32), nullable=True)
     date_of_birth: Mapped[date | None] = mapped_column(Date, nullable=True)

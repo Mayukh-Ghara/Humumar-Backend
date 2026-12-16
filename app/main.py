@@ -8,6 +8,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import RedisSession
 from app.api.v1.endpoints import (
     auth,
     customers,
@@ -17,6 +18,7 @@ from app.api.v1.endpoints import (
     zone_admins,
 )
 from app.core.config import settings
+from app.core.redis import close_redis, init_redis
 from app.db.session import engine, get_db
 from app.services.otp import get_sms_provider
 
@@ -25,8 +27,10 @@ DBSession = Annotated[AsyncSession, Depends(get_db)]
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    await init_redis()
     get_sms_provider()
     yield
+    await close_redis()
     await engine.dispose()
 
 
@@ -65,12 +69,13 @@ async def liveness() -> dict[str, str]:
 
 
 @app.get("/readyz", tags=["health"])
-async def readiness(db: DBSession) -> dict[str, str]:
+async def readiness(db: DBSession, redis: RedisSession) -> dict[str, str]:
     try:
         await db.execute(text("SELECT 1"))
+        await redis.ping()
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable",
+            detail="Dependency unavailable",
         ) from exc
     return {"status": "ready"}

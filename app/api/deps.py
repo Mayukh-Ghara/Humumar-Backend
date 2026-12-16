@@ -5,8 +5,11 @@ from typing import Annotated, Any
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.redis import get_redis
 from app.core.security import InvalidTokenError, UserRole, decode_token
 from app.db.session import get_db
 from app.models.base_user import BaseUser
@@ -14,9 +17,11 @@ from app.services.base_user_service import BaseUserCRUD, PasswordAuthUserCRUD
 from app.services.customer_user_service import customer_user_service
 from app.services.delivery_user_service import delivery_user_service
 from app.services.merchant_user_service import merchant_user_service
+from app.services.otp import RedisOTPService
 from app.services.zone_admin_service import zone_admin_service
 
 DBSession = Annotated[AsyncSession, Depends(get_db)]
+RedisSession = Annotated[Redis, Depends(get_redis)]
 
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl="/api/v1/auth/zone-admins/login",
@@ -58,15 +63,34 @@ def _credentials_exception() -> HTTPException:
     )
 
 
+async def get_redis_otp_service(
+    redis: RedisSession,
+) -> RedisOTPService:
+    """Dependency providing a Redis-backed OTP service instance."""
+    return RedisOTPService(redis)
+
+
+RedisOTPServiceDep = Annotated[RedisOTPService, Depends(get_redis_otp_service)]
+
+
 async def get_current_principal(
     token: Annotated[str, Depends(oauth2_scheme)],
     db: DBSession,
+    redis_otp: RedisOTPServiceDep,
 ) -> Principal:
-    """Validate the Bearer access token and load the corresponding active user."""
+    """Validate the Bearer access token and load the corresponding active user.
+
+    Also rejects tokens whose JTI is present in the Redis blocklist (logout/revocation).
+    """
     try:
         payload = decode_token(token, expected_type="access")
     except InvalidTokenError as exc:
         raise _credentials_exception() from exc
+
+    if settings.JWT_BLOCKLIST_ENABLED and await redis_otp.is_token_blocklisted(
+        jti=str(payload.jti)
+    ):
+        raise _credentials_exception()
 
     service = ROLE_SERVICE_MAP.get(payload.role)
     if service is None:

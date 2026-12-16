@@ -39,11 +39,14 @@ CustomerDOB = Annotated[date, AfterValidator(validate_customer_dob)]
 
 
 class CustomerUserCreate(BaseModel):
-    """Schema for admin creation of a customer user."""
+    """Schema for admin creation of a customer user.
+
+    Mobile number is required; email is optional and not used for login.
+    """
 
     fullname: NonEmptyName | None = None
     email: NormalizedEmail | None = None
-    mobile: E164MobileStr | None = None
+    mobile: E164MobileStr
     gender: GenderType | None = None
     date_of_birth: CustomerDOB | None = None
     properties: dict[str, Any] = Field(default_factory=dict)

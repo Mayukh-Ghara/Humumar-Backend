@@ -61,6 +61,14 @@ class RefreshRequest(BaseModel):
     refresh_token: str = Field(min_length=1)
 
 
+class LogoutRequest(BaseModel):
+    """Logout payload with optional refresh token for full session revocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    refresh_token: str | None = None
+
+
 class ChangePasswordRequest(BaseModel):
     """Payload for changing the authenticated user's password."""
 

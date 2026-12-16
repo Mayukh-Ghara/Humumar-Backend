@@ -72,6 +72,7 @@ def test_models_registered_and_schema_columns() -> None:
         "email",
         "mobile",
         "password_hash",
+        "auth_provider",
         "gender",
         "date_of_birth",
         "properties",
@@ -84,8 +85,9 @@ def test_models_registered_and_schema_columns() -> None:
     }
     assert cust_table.columns["fullname"].nullable is True
     assert cust_table.columns["email"].nullable is True
-    assert cust_table.columns["mobile"].nullable is True
+    assert cust_table.columns["mobile"].nullable is False
     assert cust_table.columns["password_hash"].nullable is True
+    assert cust_table.columns["auth_provider"].nullable is False
     assert cust_table.columns["gender"].nullable is True
     assert isinstance(cust_table.columns["date_of_birth"].type, Date)
     assert cust_table.columns["mobile_verified_status"].nullable is False

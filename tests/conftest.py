@@ -13,7 +13,9 @@ os.environ.setdefault(
 )
 os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 os.environ.setdefault("OTP_HMAC_SECRET", "test-otp-hmac-secret-at-least-32-chars")
+os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 
+import fakeredis
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import IntegrityError
@@ -234,7 +236,30 @@ def fake_db() -> InMemoryAsyncSession:
 
 
 @pytest.fixture
-async def client(fake_db: InMemoryAsyncSession) -> AsyncGenerator[AsyncClient, None]:
+async def fake_redis() -> AsyncGenerator[fakeredis.FakeAsyncRedis, None]:
+    """Provide a fakeredis fake client installed as the app's Redis singleton.
+
+    Setting ``app.core.redis._redis_client`` before the app starts makes
+    ``init_redis()`` (called in lifespan) a no-op and lets ``get_redis()``
+    return the fake client, so no real Redis is required in tests.
+    """
+    import app.core.redis as redis_module
+
+    client = fakeredis.FakeAsyncRedis(decode_responses=True)
+    previous = redis_module._redis_client
+    redis_module._redis_client = client
+    try:
+        yield client
+    finally:
+        await client.aclose()
+        redis_module._redis_client = previous
+
+
+@pytest.fixture
+async def client(
+    fake_db: InMemoryAsyncSession,
+    fake_redis: fakeredis.FakeAsyncRedis,
+) -> AsyncGenerator[AsyncClient, None]:
     async def override_get_db() -> AsyncGenerator[InMemoryAsyncSession, None]:
         yield fake_db
 

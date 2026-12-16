@@ -31,6 +31,25 @@ class Settings(BaseSettings):
     SMS_PROVIDER: str = "console"
     MIN_CUSTOMER_AGE: int = 13
 
+    REDIS_URL: str = "redis://localhost:6379/0"
+    REDIS_MAX_CONNECTIONS: int = 10
+    REDIS_OTP_TTL_SECONDS: int = 300
+    REDIS_RATELIMIT_OTP_WINDOW_SECONDS: int = 3600
+    REDIS_RATELIMIT_LOGIN_WINDOW_SECONDS: int = 900
+
+    # Redis connection resilience (startup retry with exponential backoff)
+    REDIS_CONNECT_MAX_RETRIES: int = 10
+    REDIS_CONNECT_BASE_DELAY_SECONDS: float = 0.5
+    REDIS_CONNECT_MAX_DELAY_SECONDS: float = 30.0
+
+    # Login attempt rate limiting (failed auth attempts)
+    LOGIN_MAX_ATTEMPTS_PER_IP: int = 5
+    LOGIN_MAX_ATTEMPTS_PER_MOBILE: int = 5
+    LOGIN_RATELIMIT_WINDOW_SECONDS: int = 900
+
+    # JWT blocklist for logout / token revocation
+    JWT_BLOCKLIST_ENABLED: bool = True
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"

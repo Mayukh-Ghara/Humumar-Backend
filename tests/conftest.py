@@ -24,10 +24,14 @@ from sqlalchemy.sql.elements import BinaryExpression, BooleanClauseList, UnaryEx
 
 from app.db.session import get_db
 from app.main import app as fastapi_app
+from app.models.address import Address
 from app.models.customer_user import CustomerUser
 from app.models.delivery_user import DeliveryUser
+from app.models.inventory import Inventory
 from app.models.merchant_user import MerchantUser
 from app.models.otp_challenge import OTPChallenge
+from app.models.shop import Shop
+from app.models.user_login_session import UserLoginSession
 from app.models.zone_admin import ZoneAdmin
 
 
@@ -92,18 +96,30 @@ class InMemoryAsyncSession:
     """In-memory AsyncSession double supporting CRUD and OTP queries for tests."""
 
     def __init__(self) -> None:
-        self._store: dict[type[Any], dict[uuid.UUID, Any]] = {
+        self._store: dict[type[Any], dict[Any, Any]] = {
             MerchantUser: {},
             CustomerUser: {},
             DeliveryUser: {},
             ZoneAdmin: {},
             OTPChallenge: {},
+            UserLoginSession: {},
+            Address: {},
+            Shop: {},
+            Inventory: {},
         }
         self._pending_adds: list[Any] = []
         self._pending_deletes: list[Any] = []
+        self._tx_added: list[tuple[type[Any], Any]] = []
         self._tick = 0
+        self._session_seq = 0
+        self._int_seq: dict[type[Any], int] = {
+            Address: 0,
+            Shop: 0,
+            Inventory: 0,
+        }
         self.raise_unique_on_commit = False
         self.raise_unique_on_next_commit = False
+        self.fail_on_next_shop_add = False
         self.rolled_back = False
 
     def _next_now(self) -> datetime:
@@ -149,7 +165,13 @@ class InMemoryAsyncSession:
         if stmt._order_by_clauses:
             rows = self._sort_rows(rows, stmt._order_by_clauses)
         else:
-            rows = sorted(rows, key=lambda row: (row.created_at, row.id))
+            rows = sorted(
+                rows,
+                key=lambda row: (
+                    getattr(row, "created_at", None) or getattr(row, "login_time", None),
+                    row.id,
+                ),
+            )
         offset = stmt._offset or 0
         limit = stmt._limit
         sliced = rows[offset : offset + limit] if limit is not None else rows[offset:]
@@ -176,24 +198,63 @@ class InMemoryAsyncSession:
 
         raise AssertionError(f"Unsupported statement in InMemoryAsyncSession.execute: {stmt!r}")
 
-    async def commit(self) -> None:
-        if self.raise_unique_on_commit or self.raise_unique_on_next_commit:
-            self.raise_unique_on_next_commit = False
-            orig = SimpleNamespace(sqlstate="23505")
-            raise IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
-
+    async def flush(self) -> None:
+        """Stage pending adds in the active transaction and populate generated IDs."""
         for obj in self._pending_adds:
             now = self._next_now()
-            if getattr(obj, "id", None) is None:
-                obj.id = uuid.uuid4()
+            model = type(obj)
+            if isinstance(obj, Shop) and self.fail_on_next_shop_add:
+                self.fail_on_next_shop_add = False
+                raise RuntimeError("Simulated shop insert failure")
+
             if isinstance(obj, OTPChallenge):
+                if getattr(obj, "id", None) is None:
+                    obj.id = uuid.uuid4()
                 if getattr(obj, "purpose", None) is None:
                     obj.purpose = "customer_login"
                 if getattr(obj, "attempts", None) is None:
                     obj.attempts = 0
                 if getattr(obj, "created_at", None) is None:
                     obj.created_at = now
+            elif isinstance(obj, UserLoginSession):
+                if getattr(obj, "id", None) is None:
+                    self._session_seq += 1
+                    obj.id = self._session_seq
+                if getattr(obj, "login_time", None) is None:
+                    obj.login_time = now
+                if getattr(obj, "remember_me", None) is None:
+                    obj.remember_me = True
+            elif isinstance(obj, (Address, Shop, Inventory)):
+                if getattr(obj, "id", None) is None:
+                    self._int_seq[model] += 1
+                    obj.id = self._int_seq[model]
+                if isinstance(obj, Shop) and getattr(obj, "properties", None) is None:
+                    obj.properties = {}
+                if getattr(obj, "created_at", None) is None:
+                    obj.created_at = now
+                obj.updated_at = now
             else:
+                # User entity
+                for existing in self._store[model].values():
+                    if existing.id == getattr(obj, "id", None):
+                        continue
+                    if existing.mobile == obj.mobile:
+                        orig = SimpleNamespace(
+                            sqlstate="23505",
+                            pgcode="23505",
+                            constraint_name=f"uq_{model.__tablename__}_mobile",
+                        )
+                        raise IntegrityError("INSERT mobile", {}, orig)  # type: ignore[arg-type]
+                    if obj.email is not None and existing.email == obj.email:
+                        orig = SimpleNamespace(
+                            sqlstate="23505",
+                            pgcode="23505",
+                            constraint_name=f"uq_{model.__tablename__}_email",
+                        )
+                        raise IntegrityError("INSERT email", {}, orig)  # type: ignore[arg-type]
+
+                if getattr(obj, "id", None) is None:
+                    obj.id = uuid.uuid4()
                 if getattr(obj, "properties", None) is None:
                     obj.properties = {}
                 if getattr(obj, "active", None) is None:
@@ -201,22 +262,33 @@ class InMemoryAsyncSession:
                 if getattr(obj, "email_verified_status", None) is None:
                     obj.email_verified_status = False
                 if (
-                    isinstance(obj, CustomerUser)
+                    isinstance(obj, (CustomerUser, MerchantUser))
                     and getattr(obj, "mobile_verified_status", None) is None
                 ):
                     obj.mobile_verified_status = False
                 if getattr(obj, "created_at", None) is None:
                     obj.created_at = now
                 obj.updated_at = now
-            self._store[type(obj)][obj.id] = obj
+            if obj.id not in self._store[model]:
+                self._tx_added.append((model, obj.id))
+            self._store[model][obj.id] = obj
         self._pending_adds.clear()
+
+    async def commit(self) -> None:
+        if self.raise_unique_on_commit or self.raise_unique_on_next_commit:
+            self.raise_unique_on_next_commit = False
+            orig = SimpleNamespace(sqlstate="23505")
+            raise IntegrityError("INSERT", {}, orig)  # type: ignore[arg-type]
+
+        await self.flush()
+        self._tx_added.clear()
 
         for obj in self._pending_deletes:
             self._store[type(obj)].pop(obj.id, None)
         self._pending_deletes.clear()
 
         for model, model_rows in self._store.items():
-            if model is OTPChallenge:
+            if model in (OTPChallenge, UserLoginSession):
                 continue
             for row in model_rows.values():
                 row.updated_at = self._next_now()
@@ -228,6 +300,9 @@ class InMemoryAsyncSession:
         self.rolled_back = True
         self._pending_adds.clear()
         self._pending_deletes.clear()
+        for model, obj_id in self._tx_added:
+            self._store[model].pop(obj_id, None)
+        self._tx_added.clear()
 
 
 @pytest.fixture

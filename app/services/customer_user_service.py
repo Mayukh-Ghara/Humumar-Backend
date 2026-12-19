@@ -27,11 +27,6 @@ def _maybe_mark_profile_completed(customer: CustomerUser) -> None:
 class CustomerUserCRUD(BaseUserCRUD[CustomerUser, CustomerUserCreate, CustomerUserUpdate]):
     """CRUD service for customer users."""
 
-    async def get_by_mobile(self, db: AsyncSession, mobile: str) -> CustomerUser | None:
-        """Normalize mobile to E.164 and fetch the matching customer user."""
-        normalized_mobile = normalize_e164_mobile(mobile)
-        return await super().get_by_mobile(db, normalized_mobile)
-
     async def create(self, db: AsyncSession, payload: CustomerUserCreate) -> CustomerUser:
         """Create a customer user and mark profile completion if all profile fields are set.
 

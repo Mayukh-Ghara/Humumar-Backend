@@ -2,11 +2,35 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
+from app.core.phone import resolve_identifier
 from app.core.security import UserRole
 from app.schemas.base_user import NormalizedEmail, PasswordStr
 from app.schemas.customer_user import E164MobileStr
+
+DeviceKeyStr = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=128),
+]
+SixDigitOtpStr = Annotated[str, StringConstraints(pattern=r"^\d{6}$")]
+
+
+def validate_identifier(value: str) -> str:
+    """Validate and normalize an email address or E.164 mobile identifier."""
+    _, normalized = resolve_identifier(value)
+    return normalized
+
+
+NormalizedIdentifier = Annotated[str, AfterValidator(validate_identifier)]
 
 
 class OTPRequest(BaseModel):
@@ -27,7 +51,41 @@ class OTPVerifyRequest(BaseModel):
     """Payload to verify a 6-digit login OTP for a customer mobile number."""
 
     mobile: E164MobileStr
-    otp: Annotated[str, StringConstraints(pattern=r"^\d{6}$")]
+    otp: SixDigitOtpStr
+    device_key: DeviceKeyStr | None = None
+
+
+class MerchantLoginRequest(BaseModel):
+    """Credentials payload for merchant password login via email or mobile."""
+
+    identifier: NormalizedIdentifier
+    password: str = Field(min_length=1, max_length=128)
+    device_key: DeviceKeyStr | None = None
+    remember_me: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_identifier_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("identifier") is None:
+            alias = data.get("email") if data.get("email") is not None else data.get("username")
+            if alias is not None:
+                return {**data, "identifier": alias}
+        return data
+
+
+class OtpRequest(BaseModel):
+    """Payload to request a login OTP for a merchant email or mobile number."""
+
+    identifier: NormalizedIdentifier
+
+
+class OtpVerifyRequest(BaseModel):
+    """Payload to verify a 6-digit login OTP for a merchant email or mobile number."""
+
+    identifier: NormalizedIdentifier
+    otp: SixDigitOtpStr
+    device_key: DeviceKeyStr | None = None
+    remember_me: bool = False
 
 
 class CustomerTokenResponse(BaseModel):
@@ -45,6 +103,7 @@ class LoginRequest(BaseModel):
 
     email: NormalizedEmail
     password: str = Field(min_length=1, max_length=128)
+    device_key: DeviceKeyStr | None = None
 
 
 class TokenResponse(BaseModel):

@@ -14,10 +14,13 @@ from app.core.security import InvalidTokenError, UserRole, decode_token
 from app.db.session import get_db
 from app.models.base_user import BaseUser
 from app.services.base_user_service import BaseUserCRUD, PasswordAuthUserCRUD
+from app.services.captcha import CaptchaVerifier, get_captcha_verifier
 from app.services.customer_user_service import customer_user_service
 from app.services.delivery_user_service import delivery_user_service
+from app.services.merchant_registration_service import MerchantRegistrationRedisService
 from app.services.merchant_user_service import merchant_user_service
 from app.services.otp import RedisOTPService
+from app.services.storage import StorageBackend, get_storage
 from app.services.zone_admin_service import zone_admin_service
 
 DBSession = Annotated[AsyncSession, Depends(get_db)]
@@ -26,9 +29,10 @@ RedisSession = Annotated[Redis, Depends(get_redis)]
 oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl="/api/v1/auth/zone-admins/login",
     description=(
-        "Email/password login for merchants, delivery users, and zone admins. "
-        "Customers must authenticate passwordlessly via "
-        "POST /api/v1/auth/customers/otp/request and /api/v1/auth/customers/otp/verify."
+        "Email/password login for delivery users and zone admins; email or mobile "
+        "(password or OTP) login for merchants via `/api/v1/auth/merchants/login` "
+        "and `/api/v1/auth/merchants/otp/*`. Customers must authenticate passwordlessly "
+        "via POST /api/v1/auth/customers/otp/request and /api/v1/auth/customers/otp/verify."
     ),
 )
 
@@ -71,6 +75,35 @@ async def get_redis_otp_service(
 
 
 RedisOTPServiceDep = Annotated[RedisOTPService, Depends(get_redis_otp_service)]
+
+
+async def get_merchant_reg_redis_service(
+    redis: RedisSession,
+) -> MerchantRegistrationRedisService:
+    """Dependency providing the merchant registration Redis service."""
+    return MerchantRegistrationRedisService(redis)
+
+
+MerchantRegRedisDep = Annotated[
+    MerchantRegistrationRedisService,
+    Depends(get_merchant_reg_redis_service),
+]
+
+
+def get_captcha_verifier_dep() -> CaptchaVerifier:
+    """Dependency providing the configured CAPTCHA verifier."""
+    return get_captcha_verifier()
+
+
+CaptchaVerifierDep = Annotated[CaptchaVerifier, Depends(get_captcha_verifier_dep)]
+
+
+def get_storage_dep() -> StorageBackend:
+    """Dependency providing the configured shop image storage backend."""
+    return get_storage()
+
+
+StorageDep = Annotated[StorageBackend, Depends(get_storage_dep)]
 
 
 async def get_current_principal(

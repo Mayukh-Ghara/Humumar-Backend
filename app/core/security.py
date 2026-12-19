@@ -1,3 +1,5 @@
+import hashlib
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -22,6 +24,9 @@ class InvalidTokenError(Exception):
     """Raised when a JWT token is missing, malformed, expired, or has invalid claims."""
 
 
+REFRESH_TOKEN_PREFIX = "rt_"
+
+
 class TokenPayload(BaseModel):
     """Validated JWT claims payload."""
 
@@ -31,6 +36,7 @@ class TokenPayload(BaseModel):
     iat: datetime
     exp: datetime
     jti: uuid.UUID
+    sid: int | None = None
 
 
 def hash_password(password: str) -> str:
@@ -65,9 +71,10 @@ def _create_token(
     role: UserRole,
     token_type: TokenType,
     expires_delta: timedelta,
+    session_id: int | None = None,
 ) -> str:
     now = datetime.now(UTC)
-    payload = {
+    payload: dict[str, object] = {
         "sub": str(subject),
         "role": role,
         "type": token_type,
@@ -75,6 +82,8 @@ def _create_token(
         "exp": now + expires_delta,
         "jti": str(uuid.uuid4()),
     }
+    if session_id is not None:
+        payload["sid"] = session_id
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
@@ -82,6 +91,8 @@ def create_access_token(
     subject: str | uuid.UUID,
     role: UserRole,
     expires_delta: timedelta | None = None,
+    *,
+    session_id: int | None = None,
 ) -> str:
     """Create a signed JWT access token for the given user ID and role."""
     delta = expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -90,22 +101,18 @@ def create_access_token(
         role=role,
         token_type="access",
         expires_delta=delta,
+        session_id=session_id,
     )
 
 
-def create_refresh_token(
-    subject: str | uuid.UUID,
-    role: UserRole,
-    expires_delta: timedelta | None = None,
-) -> str:
-    """Create a signed JWT refresh token for the given user ID and role."""
-    delta = expires_delta or timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    return _create_token(
-        subject=subject,
-        role=role,
-        token_type="refresh",
-        expires_delta=delta,
-    )
+def generate_refresh_token() -> str:
+    """Generate a high-entropy opaque refresh token."""
+    return f"{REFRESH_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    """Return the SHA-256 hex digest used to store and look up a refresh token."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 def decode_token(token: str, expected_type: TokenType) -> TokenPayload:

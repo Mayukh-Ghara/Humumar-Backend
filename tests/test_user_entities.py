@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.models  # noqa: F401
 from app.core.security import create_access_token
 from app.db.base import Base
+from app.schemas.delivery_user import DeliveryUserUpdate
 from app.schemas.merchant_user import MerchantUserCreate, MerchantUserUpdate
 from app.schemas.zone_admin import ZoneAdminCreate
 from app.services.base_user_service import BaseUserCRUD, ConflictError
@@ -33,7 +34,7 @@ def test_models_registered_and_schema_columns() -> None:
 
     for table_name in ("merchant_user", "delivery_user", "zone_admin"):
         table = Base.metadata.tables[table_name]
-        assert set(table.columns.keys()) == {
+        expected_cols = {
             "id",
             "fullname",
             "email",
@@ -45,10 +46,16 @@ def test_models_registered_and_schema_columns() -> None:
             "created_at",
             "updated_at",
         }
+        if table_name == "merchant_user":
+            expected_cols.add("mobile_verified_status")
+            assert table.columns["email"].nullable is True
+            assert table.columns["mobile_verified_status"].nullable is False
+        else:
+            assert table.columns["email"].nullable is False
+        assert set(table.columns.keys()) == expected_cols
         assert table.columns["password_hash"].nullable is True
         assert isinstance(table.columns["properties"].type, JSONB)
         assert table.columns["properties"].nullable is False
-        assert table.columns["email"].nullable is False
         assert table.columns["mobile"].nullable is False
 
         created_at_type = table.columns["created_at"].type
@@ -124,7 +131,7 @@ def test_schema_validation_rules() -> None:
     )
     assert valid.fullname == "Alice Merchant"
     assert valid.email == "alice@example.com"
-    assert valid.mobile == "+1 (415) 555-2671"
+    assert valid.mobile == "+14155552671"
     assert valid.properties == {}
     assert valid.active is True
     assert valid.email_verified_status is False
@@ -155,8 +162,12 @@ def test_schema_validation_rules() -> None:
                 password=bad_password,
             )
 
+    # Merchant email is nullable, while mobile remains non-nullable; other roles reject null email
+    assert MerchantUserUpdate.model_validate({"email": None}).email is None
     with pytest.raises(ValidationError):
-        MerchantUserUpdate.model_validate({"email": None})
+        MerchantUserUpdate.model_validate({"mobile": None})
+    with pytest.raises(ValidationError):
+        DeliveryUserUpdate.model_validate({"email": None})
 
     with pytest.raises(ValidationError):
         MerchantUserUpdate.model_validate({"fullname": "   "})
@@ -165,7 +176,6 @@ def test_schema_validation_rules() -> None:
 @pytest.mark.parametrize(
     ("prefix", "service", "requires_password"),
     [
-        ("/api/v1/merchants", merchant_user_service, True),
         ("/api/v1/customers", customer_user_service, False),
         ("/api/v1/delivery-users", delivery_user_service, True),
         ("/api/v1/zone-admins", zone_admin_service, True),

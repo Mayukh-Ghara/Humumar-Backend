@@ -16,6 +16,7 @@ from app.schemas.customer_user import (
 )
 from app.services.base_user_service import ConflictError
 from app.services.customer_user_service import customer_user_service
+from app.services.login_session_service import login_session_service
 from app.services.otp import OTPRateLimitError, OTPVerificationError, get_sms_provider
 
 router = APIRouter(prefix="/customers", tags=["customers"])
@@ -111,6 +112,12 @@ async def delete_my_account(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Customer user not found",
         )
+    await login_session_service.revoke_all_for_user(
+        db,
+        customer.id,
+        role="customer",
+        reason="account_deleted",
+    )
 
 
 @router.post(

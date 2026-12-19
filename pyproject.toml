@@ -14,6 +14,11 @@ dependencies = [
     "pyjwt>=2.15.1",
     "sqlalchemy[asyncio]>=2.1.9",
     "redis>=5.0.0",
+    "geoalchemy2>=0.21.0",
+    "pillow>=13.0.0",
+    "python-multipart>=0.0.34",
+    "boto3>=1.45.3",
+    "httpx>=0.29.0",
 ]
 
 [dependency-groups]

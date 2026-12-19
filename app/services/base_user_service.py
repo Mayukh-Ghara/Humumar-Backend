@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.phone import normalize_e164_mobile
 from app.core.security import hash_password, verify_dummy_password, verify_password
 from app.models.base_user import BaseUser
 
@@ -44,8 +45,9 @@ class BaseUserCRUD[
         return await db.scalar(stmt)
 
     async def get_by_mobile(self, db: AsyncSession, mobile: str) -> ModelT | None:
-        """Fetch a single record by mobile number."""
-        stmt = select(self.model).where(self.model.mobile == mobile)
+        """Normalize mobile to E.164 and fetch the matching record."""
+        normalized_mobile = normalize_e164_mobile(mobile)
+        stmt = select(self.model).where(self.model.mobile == normalized_mobile)
         return await db.scalar(stmt)
 
     async def get_multi(
@@ -69,6 +71,9 @@ class BaseUserCRUD[
         data = payload.model_dump()
         email_value = data.get("email")
         mobile_value = data.get("mobile")
+        if mobile_value is not None:
+            mobile_value = normalize_e164_mobile(str(mobile_value))
+            data["mobile"] = mobile_value
         await self._ensure_unique_fields(
             db,
             email=str(email_value) if email_value is not None else None,
@@ -93,6 +98,9 @@ class BaseUserCRUD[
         update_data.pop("password_hash", None)
         if not update_data:
             return db_obj
+
+        if update_data.get("mobile") is not None:
+            update_data["mobile"] = normalize_e164_mobile(str(update_data["mobile"]))
 
         await self._ensure_unique_fields(
             db,
@@ -154,12 +162,19 @@ class PasswordAuthUserCRUD[
     async def authenticate(
         self,
         db: AsyncSession,
-        email: str,
+        identifier: str,
         password: str,
     ) -> ModelT | None:
-        """Verify email and password, returning the user only when active."""
-        normalized_email = email.strip().lower()
-        user = await self.get_by_email(db, normalized_email)
+        """Verify email or mobile and password, returning the user only when active."""
+        cleaned = identifier.strip()
+        if "@" in cleaned:
+            user = await self.get_by_email(db, cleaned.lower())
+        else:
+            try:
+                user = await self.get_by_mobile(db, cleaned)
+            except ValueError:
+                user = None
+
         if user is None or user.password_hash is None:
             verify_dummy_password(password)
             return None

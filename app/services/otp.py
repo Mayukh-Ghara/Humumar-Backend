@@ -1,12 +1,16 @@
 import hashlib
 import hmac
 import json
+import logging
 import math
 import secrets
+import uuid
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from redis.asyncio import Redis
+from redis.exceptions import WatchError
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,9 +19,14 @@ from app.core.phone import normalize_e164_mobile
 from app.core.redis import get_redis_client
 from app.models.otp_challenge import OTPChallenge
 
+logger = logging.getLogger(__name__)
+
 CUSTOMER_LOGIN_PURPOSE = "customer_login"
 CUSTOMER_DELETE_PURPOSE = "customer_delete"
+MERCHANT_LOGIN_PURPOSE = "merchant_login"
 _CONSOLE_ALLOWED_ENVIRONMENTS = frozenset({"development", "test"})
+
+OtpChannel = Literal["email", "mobile"]
 
 
 class OTPRateLimitError(Exception):
@@ -59,7 +68,8 @@ class TwilioSMSProvider(SMSProvider):
     """Placeholder SMS provider for Twilio integration."""
 
     async def send_otp(self, mobile: str, code: str) -> None:
-        # TODO: Integrate Twilio Programmable Messaging / Verify SDK here using env credentials.
+        # TODO: Integrate Twilio Programmable Messaging / Verify SDK here using env credentials
+        # and settings.SMS_OTP_TEMPLATE_TEXT / settings.SMS_OTP_TEMPLATE_ID.
         raise NotImplementedError("TwilioSMSProvider is not configured yet")
 
 
@@ -67,7 +77,8 @@ class MSG91SMSProvider(SMSProvider):
     """Placeholder SMS provider for MSG91 integration."""
 
     async def send_otp(self, mobile: str, code: str) -> None:
-        # TODO: Integrate MSG91 OTP HTTP API here using env credentials.
+        # TODO: Integrate MSG91 OTP HTTP API here using env credentials
+        # and settings.SMS_OTP_TEMPLATE_ID / settings.SMS_OTP_TEMPLATE_TEXT.
         raise NotImplementedError("MSG91SMSProvider is not configured yet")
 
 
@@ -81,6 +92,64 @@ def get_sms_provider() -> SMSProvider:
     if provider_name == "msg91":
         return MSG91SMSProvider()
     raise RuntimeError(f"Unsupported SMS_PROVIDER configured: {settings.SMS_PROVIDER!r}")
+
+
+class OtpSender(ABC):
+    """Abstract interface for delivering login OTP codes via email or SMS."""
+
+    @abstractmethod
+    async def send_otp(self, *, recipient: str, channel: OtpChannel, code: str) -> None:
+        """Deliver a one-time passcode to the recipient over the given channel."""
+
+
+class ConsoleOtpSender(OtpSender):
+    """Non-production OTP sender that logs OTP codes instead of sending email/SMS."""
+
+    def __init__(self, environment: str | None = None) -> None:
+        env = (environment or settings.ENVIRONMENT).strip().lower()
+        if env == "production":
+            raise RuntimeError("ConsoleOtpSender cannot be used in 'production' environment")
+
+    async def send_otp(self, *, recipient: str, channel: OtpChannel, code: str) -> None:
+        if settings.is_production:
+            raise RuntimeError("ConsoleOtpSender cannot log OTPs in 'production' environment")
+        logger.info("[DEV OTP] channel=%s recipient=%s code=%s", channel, recipient, code)
+        print(f"[DEV OTP] channel={channel} recipient={recipient} code={code}")
+
+
+class ProviderOtpSender(OtpSender):
+    """Config-driven OTP sender dispatching to real email and SMS providers."""
+
+    def __init__(
+        self,
+        *,
+        email_provider: str | None = None,
+        sms_provider: SMSProvider | None = None,
+    ) -> None:
+        self._email_provider = (email_provider or settings.EMAIL_PROVIDER).strip().lower()
+        self._sms_provider = sms_provider or get_sms_provider()
+
+    async def send_otp(self, *, recipient: str, channel: OtpChannel, code: str) -> None:
+        if channel == "mobile":
+            await self._sms_provider.send_otp(recipient, code)
+            return
+        if channel == "email":
+            raise NotImplementedError(
+                f"Email provider {self._email_provider!r} is not configured yet"
+            )
+        raise ValueError(f"Unsupported OTP channel: {channel!r}")
+
+
+def get_merchant_otp_sender() -> OtpSender:
+    """Instantiate the configured merchant OTP sender with production safety checks."""
+    sender_name = settings.MERCHANT_OTP_SENDER.strip().lower()
+    if sender_name == "console":
+        return ConsoleOtpSender(settings.ENVIRONMENT)
+    if sender_name == "provider":
+        return ProviderOtpSender()
+    raise RuntimeError(
+        f"Unsupported MERCHANT_OTP_SENDER configured: {settings.MERCHANT_OTP_SENDER!r}"
+    )
 
 
 def generate_otp_code() -> str:
@@ -98,6 +167,24 @@ def compute_otp_hmac(mobile: str, code: str) -> str:
 def verify_otp_hmac(mobile: str, code: str, expected_hash: str) -> bool:
     """Compare a candidate OTP code against its stored HMAC digest in constant time."""
     candidate_hash = compute_otp_hmac(mobile, code)
+    return hmac.compare_digest(candidate_hash, expected_hash)
+
+
+def compute_merchant_otp_hmac(user_id: uuid.UUID, channel: OtpChannel, code: str) -> str:
+    """Compute HMAC-SHA256 hex digest scoped to merchant user_id, channel, and code."""
+    key = settings.OTP_HMAC_SECRET.encode("utf-8")
+    message = f"{MERCHANT_LOGIN_PURPOSE}:{user_id}:{channel}:{code}".encode()
+    return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+
+def verify_merchant_otp_hmac(
+    user_id: uuid.UUID,
+    channel: OtpChannel,
+    code: str,
+    expected_hash: str,
+) -> bool:
+    """Compare a candidate merchant OTP code against its stored HMAC digest in constant time."""
+    candidate_hash = compute_merchant_otp_hmac(user_id, channel, code)
     return hmac.compare_digest(candidate_hash, expected_hash)
 
 
@@ -611,16 +698,20 @@ class RedisOTPService:
     def _login_mobile_key(self, mobile: str) -> str:
         return f"ratelimit:login:mobile:{mobile}"
 
+    def _login_identifier_key(self, identifier: str) -> str:
+        return f"ratelimit:login:identifier:{identifier}"
+
     async def check_login_rate_limit(
         self,
         *,
-        ip_address: str | None,
-        mobile: str | None,
+        ip_address: str | None = None,
+        mobile: str | None = None,
+        identifier: str | None = None,
     ) -> None:
-        """Check whether login is rate-limited for the given IP and/or mobile.
+        """Check whether login is rate-limited for the given IP, mobile, and/or identifier.
 
         Raises:
-            OTPRateLimitError: If either counter exceeds its threshold.
+            OTPRateLimitError: If any counter exceeds its threshold.
         """
         if ip_address is not None:
             ip_key = self._login_ip_key(ip_address)
@@ -645,13 +736,27 @@ class RedisOTPService:
                     detail="Too many failed login attempts for this mobile number.",
                 )
 
+        if identifier is not None:
+            id_key = self._login_identifier_key(identifier)
+            id_count = await self.redis.get(id_key)
+            if (
+                id_count is not None
+                and int(id_count) >= settings.LOGIN_MAX_ATTEMPTS_PER_IDENTIFIER
+            ):
+                ttl = await self.redis.ttl(id_key)
+                raise OTPRateLimitError(
+                    retry_after=max(1, ttl),
+                    detail="Too many failed login attempts. Please try again later.",
+                )
+
     async def record_failed_login(
         self,
         *,
         ip_address: str | None = None,
         mobile: str | None = None,
+        identifier: str | None = None,
     ) -> None:
-        """Increment failed-login counters for IP and/or mobile.
+        """Increment failed-login counters for IP, mobile, and/or identifier.
 
         Each counter expires after ``LOGIN_RATELIMIT_WINDOW_SECONDS``.
         """
@@ -669,31 +774,192 @@ class RedisOTPService:
             if mobile_count == 1:
                 await self.redis.expire(mobile_key, window)
 
+        if identifier is not None:
+            id_key = self._login_identifier_key(identifier)
+            id_count = await self.redis.incr(id_key)
+            if id_count == 1:
+                await self.redis.expire(id_key, window)
+
     async def clear_login_attempts(
         self,
         *,
         ip_address: str | None = None,
         mobile: str | None = None,
+        identifier: str | None = None,
     ) -> None:
         """Clear failed-login counters after a successful authentication."""
         if ip_address is not None:
             await self.redis.delete(self._login_ip_key(ip_address))
         if mobile is not None:
             await self.redis.delete(self._login_mobile_key(mobile))
+        if identifier is not None:
+            await self.redis.delete(self._login_identifier_key(identifier))
 
-    # -- JWT blocklist ----------------------------------------------------
+    # -- merchant OTP login ------------------------------------------------
+
+    def _merchant_otp_key(self, user_id: uuid.UUID) -> str:
+        return f"otp:merchant:{user_id}:{MERCHANT_LOGIN_PURPOSE}"
+
+    def _merchant_otp_ratelimit_key(self, identifier: str) -> str:
+        return f"ratelimit:merchant_otp:id:{identifier}"
+
+    def _merchant_otp_cooldown_key(self, identifier: str) -> str:
+        return f"ratelimit:merchant_otp:cooldown:{identifier}"
+
+    def _merchant_otp_ip_key(self, ip_address: str) -> str:
+        return f"ratelimit:merchant_otp:ip:{ip_address}"
+
+    async def enforce_merchant_otp_rate_limits(
+        self,
+        *,
+        identifier: str,
+        ip_address: str | None = None,
+    ) -> None:
+        """Enforce cooldown, per-IP, and per-identifier hourly limits for merchant OTP.
+
+        Executed regardless of whether the merchant exists so accounts cannot be
+        enumerated via rate-limit or cooldown responses.
+        """
+        cooldown_key = self._merchant_otp_cooldown_key(identifier)
+        if await self.redis.exists(cooldown_key):
+            ttl = await self.redis.ttl(cooldown_key)
+            raise OTPRateLimitError(
+                retry_after=max(1, ttl),
+                detail="Please wait before requesting another OTP",
+            )
+
+        if ip_address is not None:
+            ip_key = self._merchant_otp_ip_key(ip_address)
+            ip_count = await self.redis.incr(ip_key)
+            if ip_count == 1:
+                await self.redis.expire(ip_key, settings.REDIS_RATELIMIT_OTP_WINDOW_SECONDS)
+            if ip_count > settings.MERCHANT_OTP_MAX_REQUESTS_PER_IP_PER_HOUR:
+                ttl = await self.redis.ttl(ip_key)
+                raise OTPRateLimitError(
+                    retry_after=max(1, ttl),
+                    detail="Too many OTP requests from this IP",
+                )
+
+        id_key = self._merchant_otp_ratelimit_key(identifier)
+        id_count = await self.redis.incr(id_key)
+        if id_count == 1:
+            await self.redis.expire(id_key, settings.REDIS_RATELIMIT_OTP_WINDOW_SECONDS)
+        if id_count > settings.MERCHANT_OTP_MAX_REQUESTS_PER_IDENTIFIER_PER_HOUR:
+            ttl = await self.redis.ttl(id_key)
+            raise OTPRateLimitError(
+                retry_after=max(1, ttl),
+                detail="Too many OTP requests for this identifier",
+            )
+
+        await self.redis.set(
+            cooldown_key,
+            "1",
+            ex=settings.MERCHANT_OTP_RESEND_COOLDOWN_SECONDS,
+        )
+
+    async def issue_merchant_otp(
+        self,
+        *,
+        user_id: uuid.UUID,
+        channel: OtpChannel,
+        recipient: str,
+        sender: OtpSender,
+    ) -> None:
+        """Generate, hash, store, and send a 6-digit login OTP for an active merchant."""
+        now = datetime.now(UTC)
+        ttl_seconds = settings.MERCHANT_OTP_TTL_SECONDS
+        expires_at = now + timedelta(seconds=ttl_seconds)
+
+        code = generate_otp_code()
+        code_hash = compute_merchant_otp_hmac(user_id, channel, code)
+        payload: dict[str, str | int] = {
+            "code_hash": code_hash,
+            "channel": channel,
+            "attempts": 0,
+            "expires_at": expires_at.isoformat(),
+            "created_at": now.isoformat(),
+        }
+
+        otp_key = self._merchant_otp_key(user_id)
+        await self.redis.set(otp_key, json.dumps(payload), ex=ttl_seconds)
+        await sender.send_otp(recipient=recipient, channel=channel, code=code)
+
+    async def verify_merchant_otp(
+        self,
+        *,
+        user_id: uuid.UUID,
+        channel: OtpChannel,
+        code: str,
+    ) -> bool:
+        """Atomically verify and consume a single-use merchant login OTP."""
+        otp_key = self._merchant_otp_key(user_id)
+        max_watch_retries = 10
+
+        for _ in range(max_watch_retries):
+            now = datetime.now(UTC)
+            async with self.redis.pipeline(transaction=True) as pipe:
+                try:
+                    await pipe.watch(otp_key)
+                    raw = await pipe.get(otp_key)
+                    if raw is None:
+                        raise OTPVerificationError("Invalid or expired OTP")
+
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        pipe.multi()
+                        pipe.delete(otp_key)
+                        await pipe.execute()
+                        raise OTPVerificationError("Invalid or expired OTP") from exc
+
+                    if data.get("channel") != channel:
+                        raise OTPVerificationError("Invalid or expired OTP")
+
+                    expires_at = datetime.fromisoformat(data["expires_at"])
+                    attempts = int(data.get("attempts", 0))
+                    if expires_at <= now or attempts >= settings.OTP_MAX_ATTEMPTS:
+                        pipe.multi()
+                        pipe.delete(otp_key)
+                        await pipe.execute()
+                        raise OTPVerificationError("Invalid or expired OTP")
+
+                    if not verify_merchant_otp_hmac(
+                        user_id, channel, code, str(data["code_hash"])
+                    ):
+                        attempts += 1
+                        data["attempts"] = attempts
+                        ttl = await pipe.ttl(otp_key)
+                        pipe.multi()
+                        if attempts >= settings.OTP_MAX_ATTEMPTS:
+                            pipe.delete(otp_key)
+                        else:
+                            pipe.set(otp_key, json.dumps(data), ex=max(ttl, 1))
+                        await pipe.execute()
+                        raise OTPVerificationError("Invalid or expired OTP")
+
+                    # Valid OTP: consume atomically so concurrent requests cannot reuse it.
+                    pipe.multi()
+                    pipe.delete(otp_key)
+                    await pipe.execute()
+                    return True
+                except WatchError:
+                    continue
+
+        raise OTPVerificationError("Invalid or expired OTP")
+
+    # -- JWT blocklist (access tokens only) -------------------------------
 
     def _blocklist_key(self, jti: str) -> str:
         return f"blocklist:jti:{jti}"
 
     async def block_token(self, *, jti: str, ttl_seconds: int) -> None:
-        """Add a JWT JTI to the blocklist with a TTL matching the token's remaining life."""
+        """Add an access token JTI to the blocklist with a TTL matching its remaining life."""
         if not settings.JWT_BLOCKLIST_ENABLED:
             return
         await self.redis.set(self._blocklist_key(jti), "1", ex=max(ttl_seconds, 1))
 
     async def is_token_blocklisted(self, *, jti: str) -> bool:
-        """Return ``True`` if the JTI is present in the blocklist."""
+        """Return ``True`` if the access token JTI is present in the blocklist."""
         if not settings.JWT_BLOCKLIST_ENABLED:
             return False
         return await self.redis.exists(self._blocklist_key(jti)) == 1

@@ -1,5 +1,5 @@
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import fakeredis
@@ -12,11 +12,13 @@ from app.core.config import settings
 from app.core.security import (
     InvalidTokenError,
     create_access_token,
-    create_refresh_token,
     decode_token,
+    generate_refresh_token,
     hash_password,
+    hash_refresh_token,
     verify_password,
 )
+from app.models.user_login_session import UserLoginSession
 from app.schemas.customer_user import CustomerUserCreate
 from app.schemas.delivery_user import DeliveryUserCreate
 from app.schemas.merchant_user import MerchantUserCreate
@@ -24,8 +26,8 @@ from app.schemas.zone_admin import ZoneAdminCreate
 from app.services.base_user_service import ConflictError
 from app.services.customer_user_service import customer_user_service
 from app.services.delivery_user_service import delivery_user_service
+from app.services.login_session_service import login_session_service
 from app.services.merchant_user_service import merchant_user_service
-from app.services.otp import RedisOTPService
 from app.services.zone_admin_service import zone_admin_service
 from scripts.create_zone_admin import create_zone_admin_record
 from tests.conftest import InMemoryAsyncSession
@@ -39,25 +41,26 @@ def test_argon2_hashing_and_jwt_claims() -> None:
     assert verify_password("SecretPass1", "") is False
 
     user_id = uuid.uuid4()
-    access = create_access_token(user_id, "merchant")
-    refresh = create_refresh_token(user_id, "merchant")
+    access = create_access_token(user_id, "merchant", session_id=42)
 
     access_payload = decode_token(access, expected_type="access")
     assert access_payload.sub == user_id
     assert access_payload.role == "merchant"
     assert access_payload.type == "access"
+    assert access_payload.sid == 42
     assert isinstance(access_payload.jti, uuid.UUID)
 
-    refresh_payload = decode_token(refresh, expected_type="refresh")
-    assert refresh_payload.sub == user_id
-    assert refresh_payload.role == "merchant"
-    assert refresh_payload.type == "refresh"
+    # Refresh tokens are opaque high-entropy strings, not JWTs
+    refresh = generate_refresh_token()
+    assert refresh.startswith("rt_")
+    assert len(refresh) > 40
+    digest = hash_refresh_token(refresh)
+    assert len(digest) == 64
+    assert digest == hash_refresh_token(refresh)
+    assert digest != hash_refresh_token(generate_refresh_token())
 
-    # Reject wrong token type
     with pytest.raises(InvalidTokenError):
-        decode_token(refresh, expected_type="access")
-    with pytest.raises(InvalidTokenError):
-        decode_token(access, expected_type="refresh")
+        decode_token(refresh, expected_type="refresh")
 
     # Reject expired token
     expired = create_access_token(user_id, "merchant", expires_delta=timedelta(seconds=-5))
@@ -162,6 +165,7 @@ async def test_login_flows_and_failure_cases(
     form_claims = decode_token(form_resp.json()["access_token"], expected_type="access")
     assert form_claims.role == "zone_admin"
 
+    assert inactive_merchant.email is not None
     # Generic 401 on wrong password, unknown email, inactive user, wrong role table
     for email, pwd in (
         ("merchant@example.com", "WrongPass1"),
@@ -233,7 +237,12 @@ async def test_refresh_me_and_change_password(
     new_tokens = ref_resp.json()
     assert new_tokens["access_token"] != tokens["access_token"]
 
-    cust_refresh = create_refresh_token(customer.id, "customer")
+    _, cust_refresh = await login_session_service.create_session(
+        db,
+        user_id=customer.id,
+        role="customer",
+        device_key="customer-test-device",
+    )
     cust_ref_resp = await client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": cust_refresh},
@@ -316,8 +325,8 @@ async def test_rbac_access_matrix_on_user_routers(
     fake_db: InMemoryAsyncSession,
 ) -> None:
     db = cast(AsyncSession, fake_db)
-    # Public signup for merchants and delivery-users
-    m1_resp = await client.post(
+    # Public signup removed for merchants (must use /api/v1/merchants/register with OTP)
+    old_m_post = await client.post(
         "/api/v1/merchants",
         json={
             "fullname": "Merchant Public",
@@ -326,8 +335,18 @@ async def test_rbac_access_matrix_on_user_routers(
             "password": "Password1",
         },
     )
-    assert m1_resp.status_code == 201
-    m1_id = m1_resp.json()["id"]
+    assert old_m_post.status_code == 405
+
+    m1 = await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Public",
+            email="mpub@example.com",
+            mobile="+14155553001",
+            password="Password1",
+        ),
+    )
+    m1_id = str(m1.id)
 
     d1_resp = await client.post(
         "/api/v1/delivery-users",
@@ -532,27 +551,15 @@ async def test_refresh_token_rotation_revokes_old_token(
     assert old_ref_resp.status_code == 401
     assert old_ref_resp.json()["detail"] == "Invalid or expired refresh token"
 
-    # New refresh token still works
-    new_ref_resp = await client.post(
-        "/api/v1/auth/refresh",
-        json={"refresh_token": new_tokens["refresh_token"]},
-    )
-    assert new_ref_resp.status_code == 200
-
-    # The new access token works on /auth/me
-    me_resp = await client.get(
-        "/api/v1/auth/me",
-        headers={"Authorization": f"Bearer {new_tokens['access_token']}"},
-    )
-    assert me_resp.status_code == 200
+    # New refresh token still works (before any reuse is detected)
+    # (covered by test_refresh_token_reuse_revokes_session for reuse revocation)
 
 
-async def test_manually_blocklisted_refresh_token_rejected(
+async def test_revoked_login_session_refresh_token_rejected(
     client: AsyncClient,
     fake_db: InMemoryAsyncSession,
-    fake_redis: fakeredis.FakeAsyncRedis,
 ) -> None:
-    """A refresh token whose JTI is blocklisted in Redis is rejected on /refresh."""
+    """A refresh token from a revoked PostgreSQL session is rejected on /refresh."""
     db = cast(AsyncSession, fake_db)
     merchant = await merchant_user_service.create(
         db,
@@ -564,16 +571,15 @@ async def test_manually_blocklisted_refresh_token_rejected(
         ),
     )
 
-    # Create a refresh token and manually blocklist its JTI in Redis
-    refresh = create_refresh_token(merchant.id, "merchant")
-    payload = decode_token(refresh, expected_type="refresh")
+    session_row, refresh = await login_session_service.create_session(
+        db,
+        user_id=merchant.id,
+        role="merchant",
+        device_key="revoked-device",
+    )
+    assert await login_session_service.revoke_by_id(db, session_row.id, reason="logout") is True
 
-    otp_service = RedisOTPService(redis=fake_redis)
-    await otp_service.block_token(jti=str(payload.jti), ttl_seconds=300)
-
-    assert await otp_service.is_token_blocklisted(jti=str(payload.jti)) is True
-
-    # /refresh with blocklisted token -> 401
+    # /refresh with a revoked session's token -> 401
     resp = await client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh},
@@ -635,7 +641,7 @@ async def test_logout_without_refresh_token(
     client: AsyncClient,
     fake_db: InMemoryAsyncSession,
 ) -> None:
-    """Logout without a refresh token only revokes the access token; refresh still works."""
+    """Logout without a refresh token revokes both the access token and its session."""
     db = cast(AsyncSession, fake_db)
     await merchant_user_service.create(
         db,
@@ -669,12 +675,12 @@ async def test_logout_without_refresh_token(
     )
     assert me_resp.status_code == 401
 
-    # Refresh token still works (was not revoked)
+    # Refresh session is revoked via the access token's sid -> 401
     ref_resp = await client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": tokens["refresh_token"]},
     )
-    assert ref_resp.status_code == 200
+    assert ref_resp.status_code == 401
 
 
 async def test_customer_refresh_token_rotation(
@@ -723,3 +729,168 @@ async def test_customer_refresh_token_rotation(
     )
     assert me_resp.status_code == 200
     assert me_resp.json()["role"] == "customer"
+
+
+async def test_refresh_token_reuse_revokes_session(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+) -> None:
+    """Replaying a rotated refresh token revokes the whole session."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Reuse",
+            email="mreuse@example.com",
+            mobile="+14155554005",
+            password="Password1",
+        ),
+    )
+
+    login_resp = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={"email": "mreuse@example.com", "password": "Password1"},
+    )
+    assert login_resp.status_code == 200
+    tokens = login_resp.json()
+
+    refresh_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert refresh_resp.status_code == 200
+    rotated = refresh_resp.json()
+
+    # Replay the previously rotated token -> 401
+    replay = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": tokens["refresh_token"]},
+    )
+    assert replay.status_code == 401
+
+    # Reuse revoked the whole session, so even the rotated token is now rejected
+    after_reuse = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": rotated["refresh_token"]},
+    )
+    assert after_reuse.status_code == 401
+
+
+async def test_login_same_device_key_reuses_session_row(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+) -> None:
+    """Re-login on the same device_key updates the existing session row."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Device",
+            email="mdevice@example.com",
+            mobile="+14155554006",
+            password="Password1",
+        ),
+    )
+
+    first_login = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={
+            "email": "mdevice@example.com",
+            "password": "Password1",
+            "device_key": "phone-1",
+        },
+    )
+    assert first_login.status_code == 200
+
+    second_login = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={
+            "email": "mdevice@example.com",
+            "password": "Password1",
+            "device_key": "phone-1",
+        },
+    )
+    assert second_login.status_code == 200
+    assert len(fake_db._store[UserLoginSession]) == 1
+    second_tokens = second_login.json()
+
+    # Second login's token works
+    refresh_resp = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": second_tokens["refresh_token"]},
+    )
+    assert refresh_resp.status_code == 200
+
+    # A different device gets its own session row
+    other_device = await client.post(
+        "/api/v1/auth/merchants/login",
+        json={
+            "email": "mdevice@example.com",
+            "password": "Password1",
+            "device_key": "phone-2",
+        },
+    )
+    assert other_device.status_code == 200
+    assert len(fake_db._store[UserLoginSession]) == 2
+
+
+async def test_login_without_device_key_creates_new_session(
+    client: AsyncClient,
+    fake_db: InMemoryAsyncSession,
+) -> None:
+    """Omitting device_key falls back to a generated key, one session per login."""
+    db = cast(AsyncSession, fake_db)
+    await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant NoDevice",
+            email="mnodevice@example.com",
+            mobile="+14155554007",
+            password="Password1",
+        ),
+    )
+
+    for _ in range(2):
+        login_resp = await client.post(
+            "/api/v1/auth/merchants/login",
+            json={"email": "mnodevice@example.com", "password": "Password1"},
+        )
+        assert login_resp.status_code == 200
+
+    assert len(fake_db._store[UserLoginSession]) == 2
+
+
+async def test_cleanup_expired_login_sessions(
+    fake_db: InMemoryAsyncSession,
+) -> None:
+    """Cleanup deletes sessions expired beyond the retention grace period."""
+    db = cast(AsyncSession, fake_db)
+    merchant = await merchant_user_service.create(
+        db,
+        MerchantUserCreate(
+            fullname="Merchant Cleanup",
+            email="mcleanup@example.com",
+            mobile="+14155554008",
+            password="Password1",
+        ),
+    )
+
+    expired_session, _ = await login_session_service.create_session(
+        db,
+        user_id=merchant.id,
+        role="merchant",
+        device_key="old-device",
+    )
+    active_session, _ = await login_session_service.create_session(
+        db,
+        user_id=merchant.id,
+        role="merchant",
+        device_key="active-device",
+    )
+    expired_session.expires_at = datetime.now(UTC) - timedelta(days=2)
+
+    deleted = await login_session_service.cleanup_expired(db)
+    assert deleted == 1
+    remaining_ids = set(fake_db._store[UserLoginSession].keys())
+    assert expired_session.id not in remaining_ids
+    assert active_session.id in remaining_ids

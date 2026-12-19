@@ -13,7 +13,8 @@ Async backend API built with **FastAPI**, **SQLAlchemy (async)**, **Alembic**, a
 
 ## Authentication Overview
 
-- **Merchants, Delivery Users, and Zone Admins**: Email & password authentication (`OAuth2PasswordBearer` + JWT access/refresh tokens).
+- **Merchants, Delivery Users, and Zone Admins**: Email & password authentication (`OAuth2PasswordBearer` + JWT access tokens and rotating, PostgreSQL-backed opaque refresh tokens).
+- **Refresh sessions**: Stored hashed in `user_login_session` (one row per user/device), single-use with reuse detection, revocation on logout/password change, and automatic cleanup after expiry.
 - **Customers**: Passwordless mobile OTP authentication via:
   - `POST /api/v1/auth/customers/otp/request`
   - `POST /api/v1/auth/customers/otp/verify`
